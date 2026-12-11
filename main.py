@@ -4,403 +4,286 @@ import posix
 
 gc.disable()
 
-_B_TOKS = b"0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64".split()
-STR_TABLE = "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63".split()
-POW2_64 = tuple(1 << i for i in range(64))
-MSB_TABLE = (0,) + POW2_64
-COL_BIT_BYTES = dict(zip(_B_TOKS[:30], POW2_64[:30]))
-INT_BYTES = dict(zip(_B_TOKS, range(65)))
-ZEROS_64 = [0] * 64
+# ---- lookup tables (all C-level, no per-run loops) -------------------------------
+T = b"0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64".split()
+S = "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63".split()
+P = tuple(1 << i for i in range(64))
+M = (0,) + P
+CB = dict(zip(T[:30], P[:30]))
+IB = dict(zip(T, range(65)))
+Z = [0] * 64
 
-_ALL_2048 = (1 << 2048) - 1
-_L1024 = (1 << 1024) - 1
-N0 = 0xAAAAAAAA * (_ALL_2048 // ((1 << 64) - 1))
-N1 = (0xCCCCCCCC * (((1 << 64) - 1) // 0xFFFFFFFF)) * (_ALL_2048 // ((1 << 128) - 1))
-N2 = (0xF0F0F0F0 * (((1 << 128) - 1) // 0xFFFFFFFF)) * (_ALL_2048 // ((1 << 256) - 1))
-N3 = (0xFF00FF00 * (((1 << 256) - 1) // 0xFFFFFFFF)) * (_ALL_2048 // ((1 << 512) - 1))
-N4 = (0xFFFF0000 * (((1 << 512) - 1) // 0xFFFFFFFF)) * (_ALL_2048 // ((1 << 1024) - 1))
-L0, L1, L2, L3, L4 = N0 & _L1024, N1 & _L1024, N2 & _L1024, N3 & _L1024, N4 & _L1024
-
-PACK_32I = _struct.Struct("<32I").pack
-UNPACK_32I = _struct.Struct("<32I").unpack
-PACK_64I = _struct.Struct("<64I").pack
-UNPACK_64I = _struct.Struct("<64I").unpack
+# ---- 64x30 -> 30x64 bit-matrix transpose, as 5 delta swaps on one 2048-bit int ----
+A = (1 << 2048) - 1
+STEPS = []
+for i, p in enumerate((0xAAAAAAAA, 0xCCCCCCCC, 0xF0F0F0F0, 0xFF00FF00, 0xFFFF0000)):
+    w = 1 << (i + 5)
+    STEPS.append((31 << i, p * (((1 << w) - 1) // 0xFFFFFFFF) * (A // ((1 << (2 * w)) - 1))))
+STEPS = tuple(STEPS)
+_P = _struct.Struct("<64I")
+PACK, UNPACK = _P.pack, _P.unpack
 
 
-def solve_bytes(data):
+def solve(data):
     lines = data.splitlines()
     if not lines:
         return b""
-    bget = COL_BIT_BYTES.__getitem__
-    iget = INT_BYTES.__getitem__
-    str_tab = STR_TABLE
-    pow2 = POW2_64
-    msb = MSB_TABLE
-    zeros = ZEROS_64
-    p32, u32 = PACK_32I, UNPACK_32I
-    p64, u64 = PACK_64I, UNPACK_64I
-    l0, l1, l2, l3, l4 = L0, L1, L2, L3, L4
-    n0, n1, n2, n3, n4 = N0, N1, N2, N3, N4
-    from_bytes = int.from_bytes
+    bget = CB.__getitem__
+    iget = IB.__getitem__
+    msb = M
+    pow2 = P
+    rev_pow = P[::-1]
+    strs = S
+    zeros = Z
+    pack, unpack = PACK, UNPACK
+    fb = int.from_bytes
 
-    t_cases = int(lines[0])
     pos = 1
     out = []
 
-    seen_masks = set()
-    seen_clear = seen_masks.clear
-    seen_add = seen_masks.add
-
-    col_rows = {}
-    col_rows_clear = col_rows.clear
-
+    seen = set()
+    seen_clear = seen.clear
+    seen_add = seen.add
+    col = {}
+    col_clear = col.clear
     rmask = {}
     rmask_clear = rmask.clear
-
     compat = {}
     compat_clear = compat.clear
     compat_get = compat.get
-
     memo = {}
     memo_clear = memo.clear
     memo_get = memo.get
-
     all_rows = 0
-    root_cols = ()
+    cols = ()
     fails = 0
 
-    def get_compat(rb):
+    # rows whose mask conflicts with row bit b (memoised on first use)
+    def compat_of(b):
         conf = 0
-        m = rmask[rb]
+        m = rmask[b]
         while m:
             lsb = m & -m
-            conf |= col_rows[lsb]
+            conf |= col[lsb]
             m ^= lsb
         cp = all_rows ^ conf
-        compat[rb] = cp
+        compat[b] = cp
         return cp
 
+    # Best cover of start_rem weighing MORE than start_lb, or -1.
+    # memo[m] >= 0 is the exact optimum of column set m; memo[m] < 0 proves
+    # optimum(m) <= -memo[m] - 2, so memo[m] == -1 means m has no cover at all.
     def dfs(start_rem, avail, start_lb):
         nonlocal fails
         if avail <= start_lb:
             return -1
-        v = memo_get(start_rem)
-        if v is not None:
-            if v >= 0:
-                return v if v > start_lb else -1
-            if -v - 2 <= start_lb:
-                return -1
-
         rem = start_rem
-        u_forced = 0
-        c_forced = 0
-        cur_lb = start_lb
-
+        forced = 0
+        cur = start_lb
+        cond = False
         while True:
-            if cur_lb >= 0:
-                if avail <= cur_lb:
-                    memo[start_rem] = -(start_lb + 2)
-                    return -1
-                top_b = msb[avail.bit_length()]
-                if cur_lb >= top_b:
-                    while True:
-                        c_forced |= top_b
-                        rem ^= rmask[top_b]
-                        cp = compat_get(top_b)
-                        if cp is None:
-                            cp = get_compat(top_b)
-                        avail &= cp
-                        cur_lb ^= top_b
-                        if avail <= cur_lb:
-                            memo[start_rem] = -(start_lb + 2)
-                            return -1
-                        top_b = msb[avail.bit_length()]
-                        if cur_lb < top_b:
-                            break
-                    v = memo_get(rem)
-                    if v is not None:
-                        if v >= 0:
-                            if v > cur_lb:
-                                tot = u_forced | c_forced | v
-                                memo[start_rem] = tot
-                                return tot
-                            memo[start_rem] = -(start_lb + 2)
-                            return -1
-                        if -v - 2 <= cur_lb:
-                            memo[start_rem] = -(start_lb + 2)
-                            return -1
-
-            best_d = 65
-            best_opts = 0
-            prev_rem = rem
-            unit_found = False
-
-            for cb, cr in root_cols:
-                if not (rem & cb):
-                    continue
-                opts = avail & cr
-                o1 = opts & (opts - 1)
-                if not o1:
-                    if not opts:
-                        fails += 1
-                        if rem == prev_rem:
-                            memo[rem] = -1
-                        memo[start_rem] = -1 if c_forced == 0 else -(start_lb + 2)
-                        return -1
-                    if c_forced == 0:
-                        u_forced |= opts
-                    else:
-                        c_forced |= opts
-                    rem ^= rmask[opts]
-                    cp = compat_get(opts)
-                    if cp is None:
-                        cp = get_compat(opts)
-                    avail &= cp
-                    if cur_lb >= 0:
-                        cur_lb -= opts
-                        if cur_lb < -1:
-                            cur_lb = -1
-                    unit_found = True
-                elif best_d == 2:
-                    if opts > best_opts and not (o1 & (o1 - 1)):
-                        best_opts = opts
-                elif not (o1 & (o1 - 1)):
-                    best_d = 2
-                    best_opts = opts
-                else:
-                    d = o1.bit_count() + 1
-                    if d < best_d or (d == best_d and opts > best_opts):
-                        best_d = d
-                        best_opts = opts
-
-            if not unit_found:
-                break
-            if not rem:
-                tot = u_forced | c_forced
-                if c_forced == 0:
-                    memo[start_rem] = tot
-                    return tot if tot > start_lb else -1
-                if tot > start_lb:
-                    memo[start_rem] = tot
-                    return tot
-                memo[start_rem] = -(start_lb + 2)
-                return -1
-            if avail <= cur_lb:
-                memo[start_rem] = -(start_lb + 2)
-                return -1
             v = memo_get(rem)
             if v is not None:
                 if v >= 0:
-                    tot = u_forced | c_forced | v
-                    if c_forced == 0:
-                        memo[start_rem] = tot
-                        return tot if tot > start_lb else -1
-                    if v > cur_lb:
+                    tot = forced | v
+                    if v > cur:
                         memo[start_rem] = tot
                         return tot
+                    memo[start_rem] = tot if not cond else -(start_lb + 2)
+                    return -1
+                if -v - 2 <= cur:
+                    memo[start_rem] = -1 if (v == -1 and not cond) else -(start_lb + 2)
+                    return -1
+            if cur >= 0:
+                # a cover above cur must hold every bit of cur that avail can still beat
+                if avail <= cur:
                     memo[start_rem] = -(start_lb + 2)
                     return -1
-                if -v - 2 <= cur_lb:
-                    memo[start_rem] = -1 if (v == -1 and c_forced == 0) else -(start_lb + 2)
-                    return -1
-
-        if cur_lb >= 0 or fails < 12:
-            k_lim = 64 if cur_lb >= 0 else 6
-            top_b = msb[avail.bit_length()]
-            if not (best_opts & top_b):
-                tb_d = k_lim + 1
-                tb_opts = 0
-                m = rmask[top_b]
+                top = msb[avail.bit_length()]
+                if cur >= top:
+                    while True:
+                        forced |= top
+                        rem ^= rmask[top]
+                        cp = compat_get(top)
+                        if cp is None:
+                            cp = compat_of(top)
+                        avail &= cp
+                        cur ^= top
+                        cond = True
+                        if avail <= cur:
+                            memo[start_rem] = -(start_lb + 2)
+                            return -1
+                        top = msb[avail.bit_length()]
+                        if cur < top:
+                            break
+                    continue
+            bd = 65
+            bo = 0
+            unit = False
+            for cr, cb in cols:
+                if not (rem & cb):
+                    continue
+                o = avail & cr
+                d = o.bit_count()
+                if d < bd:
+                    if d < 2:
+                        if not d:
+                            fails += 1
+                            memo[rem] = -1
+                            memo[start_rem] = -1 if not cond else -(start_lb + 2)
+                            return -1
+                        forced |= o
+                        rem ^= rmask[o]
+                        cp = compat_get(o)
+                        if cp is None:
+                            cp = compat_of(o)
+                        avail &= cp
+                        if cur >= 0:
+                            cur -= o
+                            if cur < -1:
+                                cur = -1
+                        unit = True
+                    else:
+                        bd = d
+                        bo = o
+            if not unit:
+                break
+        # prefer a column of the most valuable row still available, so the first
+        # dive lands on a low-numbered cover and the bound prunes the rest
+        if cur >= 0 or fails < 6:
+            top = msb[avail.bit_length()]
+            if not (bo & top):
+                td = 17
+                to = 0
+                m = rmask[top]
                 while m:
                     lsb = m & -m
                     m ^= lsb
-                    opts = avail & col_rows[lsb]
-                    d = opts.bit_count()
-                    if d < tb_d:
-                        tb_d = d
-                        tb_opts = opts
-                if tb_opts:
-                    best_opts = tb_opts
-
-        sub_lb = cur_lb
+                    o = avail & col[lsb]
+                    d = o.bit_count()
+                    if d < td:
+                        td = d
+                        to = o
+                if to:
+                    bo = to
+        sub = cur
         best = -1
-        rem_avail = avail ^ best_opts
-        opts = best_opts
-        while opts:
-            b = msb[opts.bit_length()]
-            opts ^= b
-            if cur_lb >= 0:
-                if (b | rem_avail) <= cur_lb:
+        rest = avail ^ bo
+        o = bo
+        while o:
+            b = msb[o.bit_length()]
+            o ^= b
+            cp = compat_get(b)
+            if cp is None:
+                cp = compat_of(b)
+            ab = avail & cp
+            if cur >= 0:
+                if (b | rest) <= cur:
                     break
-                cp = compat_get(b)
-                if cp is None:
-                    cp = get_compat(b)
-                avail_b = avail & cp
-                if (b | avail_b) <= cur_lb:
+                if (b | ab) <= cur:
                     continue
-                nxt_lb = cur_lb - b
-                if nxt_lb < -1:
-                    nxt_lb = -1
+                nxt = cur - b
+                if nxt < -1:
+                    nxt = -1
             else:
-                cp = compat_get(b)
-                if cp is None:
-                    cp = get_compat(b)
-                avail_b = avail & cp
-                nxt_lb = -1
-            sub = dfs(rem ^ rmask[b], avail_b, nxt_lb)
-            if sub >= 0:
-                cand = b | sub
+                nxt = -1
+            r = dfs(rem ^ rmask[b], ab, nxt)
+            if r >= 0:
+                cand = b | r
                 if cand > best:
                     best = cand
-                if cand > cur_lb:
-                    cur_lb = cand
-
+                if cand > cur:
+                    cur = cand
         if best >= 0:
             memo[rem] = best
-            tot = u_forced | c_forced | best
+            tot = forced | best
             memo[start_rem] = tot
             return tot
-
         fails += 1
-        memo[rem] = -(sub_lb + 2)
-        memo[start_rem] = -1 if (sub_lb == -1 and c_forced == 0) else -(start_lb + 2)
+        memo[rem] = -(sub + 2)
+        memo[start_rem] = -(start_lb + 2)
         return -1
 
-    for _ in range(t_cases):
+    for _ in range(int(lines[0])):
         a_tok, b_tok = lines[pos].split()
         r_count = iget(a_tok)
         c_count = iget(b_tok)
         pos += 1
-        full_cols = (1 << c_count) - 1
+        full = (1 << c_count) - 1
 
+        # parse rows, drop duplicates (the lowest row index wins)
         seen_clear()
-        u_masks = []
-        u_orig = []
-        union_all = 0
-
-        for idx in range(r_count):
-            mask = sum(map(bget, lines[pos].split()))
-            pos += 1
-            if mask not in seen_masks:
-                seen_add(mask)
-                u_masks.append(mask)
-                u_orig.append(str_tab[idx])
-                union_all |= mask
-
-        if union_all != full_cols:
+        um = []
+        uo = []
+        ua = 0
+        for i, ln in enumerate(lines[pos : pos + r_count]):
+            m = sum(map(bget, ln.split()))
+            if m not in seen:
+                seen_add(m)
+                um.append(m)
+                uo.append(strs[i])
+                ua |= m
+        pos += r_count
+        if ua != full:
             out.append("-1")
             continue
 
-        u_count = len(u_masks)
-        if u_count == 1:
-            out.append(u_orig[0])
-            continue
+        # transpose row masks into per-column row bits with 5 swaps on one big int
+        u = len(um)
+        rev = um[::-1]
+        if u < 64:
+            rev += zeros[: 64 - u]
+        x = fb(pack(*rev), "little")
+        for sh, mk in STEPS:
+            tt = ((x >> sh) ^ x) & mk
+            x ^= tt ^ (tt << sh)
+        w = unpack(x.to_bytes(256, "little"))
+        cl = [w[c] | (w[c + 32] << 32) for c in range(c_count)]
+        col_clear()
+        col.update(zip(pow2, cl))
+        cols = tuple(sorted(zip(cl, pow2), key=lambda p: p[0].bit_count()))
 
-        col_rows_clear()
-        col_list = []
-        rev = u_masks[::-1]
-        if u_count <= 32:
-            if u_count < 32:
-                rev += zeros[: 32 - u_count]
-            x = from_bytes(p32(*rev), "little")
-            t = ((x >> 31) ^ x) & l0
-            x ^= t ^ (t << 31)
-            t = ((x >> 62) ^ x) & l1
-            x ^= t ^ (t << 62)
-            t = ((x >> 124) ^ x) & l2
-            x ^= t ^ (t << 124)
-            t = ((x >> 248) ^ x) & l3
-            x ^= t ^ (t << 248)
-            t = ((x >> 496) ^ x) & l4
-            x ^= t ^ (t << 496)
-            w32 = u32(x.to_bytes(128, "little"))
-            for c in range(c_count):
-                cb = pow2[c]
-                cr = w32[c]
-                col_rows[cb] = cr
-                col_list.append((cb, cr))
-        else:
-            if u_count < 64:
-                rev += zeros[: 64 - u_count]
-            x = from_bytes(p64(*rev), "little")
-            t = ((x >> 31) ^ x) & n0
-            x ^= t ^ (t << 31)
-            t = ((x >> 62) ^ x) & n1
-            x ^= t ^ (t << 62)
-            t = ((x >> 124) ^ x) & n2
-            x ^= t ^ (t << 124)
-            t = ((x >> 248) ^ x) & n3
-            x ^= t ^ (t << 248)
-            t = ((x >> 496) ^ x) & n4
-            x ^= t ^ (t << 496)
-            w64 = u64(x.to_bytes(256, "little"))
-            for c in range(c_count):
-                cb = pow2[c]
-                cr = w64[c] | (w64[c + 32] << 32)
-                col_rows[cb] = cr
-                col_list.append((cb, cr))
-
-        col_list.sort(key=lambda kv: kv[1].bit_count())
-        root_cols = tuple(col_list)
-
-        all_rows = (1 << u_count) - 1
+        all_rows = (1 << u) - 1
         rmask_clear()
-        b = 1 << (u_count - 1)
-        for u in range(u_count):
-            rmask[b] = u_masks[u]
-            b >>= 1
+        rmask.update(zip(rev_pow[64 - u :], um))
 
         compat_clear()
         memo_clear()
         memo[0] = 0
         fails = 0
-
-        ans_w = dfs(full_cols, all_rows, -1)
-        if ans_w < 0:
+        ans = dfs(full, all_rows, -1)
+        if ans < 0:
             out.append("-1")
             continue
-
-        ub1 = u_count - 1
         chosen = []
-        w = ans_w
+        n = u - 1
+        w = ans
         while w:
-            hb = w.bit_length() - 1
-            chosen.append(u_orig[ub1 - hb])
-            w ^= pow2[hb]
+            h = w.bit_length() - 1
+            chosen.append(uo[n - h])
+            w ^= pow2[h]
         out.append(" ".join(chosen))
-
     return ("\n".join(out) + "\n").encode("ascii")
 
 
 def main():
     env = posix.environ
-    in_dir = env.get(b"MAKEFUN_INPUT_DIR", b"/input")
+    d = env.get(b"MAKEFUN_INPUT_DIR", b"/input")
     try:
-        names = posix.listdir(in_dir)
+        names = posix.listdir(d)
     except FileNotFoundError:
         import sys
 
-        sys.stdout.buffer.write(solve_bytes(sys.stdin.buffer.read()))
+        sys.stdout.buffer.write(solve(sys.stdin.buffer.read()))
         return
-
     for name in names:
         if name.endswith(b".in"):
-            fd = posix.open(in_dir + b"/" + name, posix.O_RDONLY)
-            chunks = []
-            while True:
-                buf = posix.read(fd, 4194304)
-                if not buf:
-                    break
-                chunks.append(buf)
+            fd = posix.open(d + b"/" + name, posix.O_RDONLY)
+            data = posix.read(fd, 4194304)
             posix.close(fd)
-            data = chunks[0] if len(chunks) == 1 else (b"".join(chunks) if chunks else b"")
-            res = solve_bytes(data)
-            out_dir = env.get(b"MAKEFUN_OUTPUT_DIR", b"/output")
-            ofd = posix.open(
-                out_dir + b"/" + name[:-3] + b".out",
-                posix.O_WRONLY | posix.O_CREAT | posix.O_TRUNC,
-                0o644,
-            )
+            res = solve(data)
+            od = env.get(b"MAKEFUN_OUTPUT_DIR", b"/output")
+            ofd = posix.open(od + b"/" + name[:-3] + b".out", posix.O_WRONLY | posix.O_CREAT | posix.O_TRUNC, 0o644)
             n = posix.write(ofd, res)
             if n < len(res):
                 mv = memoryview(res)
